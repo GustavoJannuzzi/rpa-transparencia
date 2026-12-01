@@ -1,5 +1,5 @@
 playwright==1.65.2
-httpx==0.28.1
+httpx==0.29.0
 pdfplumber==0.11.11
 pydantic==2.14.4
 typer==0.29.2
