@@ -15,7 +15,10 @@ O robô percorre um item por deputado e ano, filtrando pelo id do próprio selec
 é a identidade do deputado aqui). Ele vai página a página pelo botão "Próxima" e abre
 cada detalhe. A conferência é a linha da lista × o detalhe (mesmo processo, mesma NF,
 e o valor da lista é o do detalhe menos a glosa) e, no ano, a soma das linhas de todos os deputados × as linhas da lista
-sem filtro (o número de páginas que a própria paginação mostra).
+sem filtro, lida página a página e contada por nome. A conferência do ano aponta o deputado cuja contagem difere e o
+nome que aparece na lista sem estar no select (esse não tem como ser filtrado, e as linhas dele ficam de fora).
+A paginação conta 20 registros por página, mas a tela desenha alguns em branco; essas linhas ficam fora das duas
+contas e são contadas à parte.
 
 Janela: 2025–2026, escolhida pelo tempo. Cada nota é uma página, e o ano tem ~3.500
 notas: com a pausa de 1 s, um ano leva ~2 h. Os quatro anos da legislatura dariam
@@ -28,7 +31,10 @@ são ~55 KB de menu e rodapé, iguais em todas as páginas).
 
 from __future__ import annotations
 
+import asyncio
+import json
 import re
+from collections import Counter
 from decimal import Decimal
 from html import unescape
 
@@ -66,6 +72,19 @@ def ultima_pagina(html: str) -> int:
     # no HTML o '&' vem como '&amp;': '...&amp;page=176&amp;size=20" title="Última Página"'
     m = re.search(r'href="[^"]*\bpage=(\d+)[^"]*"\s+title="Última', html)
     return int(m.group(1)) if m else 0
+
+
+def linhas_em_branco(html: str) -> int:
+    """As linhas da lista que o portal desenha vazias (`<tr class="table-itens cinza"></tr>`).
+
+    A paginação conta 20 registros por página, mas alguns saem em branco: a página
+    mostra 19 linhas. Em 2025 foram 14 páginas assim. A tela não diz o que é a linha
+    vazia, então ela fica fora da conta e é contada à parte."""
+    for t in tabelas_html(html):
+        cab = [c.texto.upper() for c in (t[0] if t else [])]
+        if cab and re.match(r"N\W*\s*PROCESSO", cab[0]):
+            return sum(1 for l in t[1:] if not any(c.texto for c in l))
+    return 0
 
 
 def ler_lista(html: str) -> list[dict]:
@@ -150,23 +169,48 @@ class Alba(FonteAssembleiaTela):
         h = guardar_original(self.con, self.id, trecho(html).encode("utf-8"), r.url, "html")
         return r.url, html, h
 
+    async def _proxima(self, html: str, url: str) -> tuple[str, str, str]:
+        """A página seguinte da lista, pelo link "Próxima" que a tela mostra. O link é um
+        GET, então a nova tentativa depois de um 500 abre o mesmo endereço."""
+        assert self.pagina is not None
+        m = re.search(r'href="([^"]*)"\s+title="Próxima', html)
+        if not m:
+            raise PortalMudou("a lista da ALBA tem mais páginas, mas não tem o link 'Próxima'")
+        alvo = self.absoluto(unescape(m.group(1)), url)
+        for tentativa in range(3):
+            try:
+                return await self._navegar(lambda: self.pagina.goto(alvo))
+            except FalhaTransitoria:
+                if tentativa == 2:
+                    raise
+                await asyncio.sleep(10 * (tentativa + 1))
+        raise AssertionError("inalcançável")
+
     async def descobrir(self) -> Descoberta:
         assert self.pagina is not None
         await self.ir(self.inicio, wait_until="domcontentloaded")
         deputados = opcoes_deputado(await self.pagina.content())
         itens, totais = [], []
         for ano in range(self.de, self.ate + 1):
+            # A lista sem filtro, lida página a página: as linhas que a tela mostra, por
+            # nome de deputado, e as linhas que ela desenha em branco. Contar "20 por
+            # página" dava 14 linhas a mais em 2025, que eram as linhas em branco.
             url, html, h = await self._buscar(ano)
+            proc = self.procedencia(url, h, f"lista sem filtro de {ano}")
             ultima = ultima_pagina(html)
-            # as linhas do ano: 20 por página até a penúltima, mais as da última
-            n_ultima = len(ler_lista(html))
-            if ultima:
-                ult = self.pagina.locator("a.paginate-button-next[title^='Última']").first
-                url, html_u, h = await self._navegar(ult.click)
-                n_ultima = len(ler_lista(html_u))
-            totais.append(TotalOficial(fonte=self.id, escopo=str(ano), metrica="linhas_da_lista_do_ano", valor=str(20 * ultima + n_ultima),
-                                       texto_original=f"{ultima + 1} páginas de 20; {n_ultima} na última",
-                                       procedencia=self.procedencia(url, h, "paginação sem filtro")))
+            por_nome: Counter[str] = Counter(l["deputado"] for l in ler_lista(html))
+            em_branco = linhas_em_branco(html)
+            for _ in range(ultima):
+                url, html, _h = await self._proxima(html, url)
+                por_nome.update(l["deputado"] for l in ler_lista(html))
+                em_branco += linhas_em_branco(html)
+            visiveis = sum(por_nome.values())
+            totais.append(TotalOficial(fonte=self.id, escopo=str(ano), metrica="linhas_da_lista_do_ano", valor=str(visiveis),
+                                       texto_original=f"{ultima + 1} páginas lidas; {em_branco} linha(s) que a tela desenha em branco ficam fora",
+                                       procedencia=proc))
+            totais.append(TotalOficial(fonte=self.id, escopo=str(ano), metrica="linhas_do_ano_por_nome", valor=str(visiveis),
+                                       texto_original=json.dumps(dict(sorted(por_nome.items())), ensure_ascii=False),
+                                       procedencia=proc))
             for did, nome in deputados:
                 itens.append(ItemInventario(chave=f"verbas-{did}-{ano}", descricao=f"Verbas de {nome} em {ano}", periodo=str(ano),
                                             parametros={"deputado": did, "nome": nome, "ano": ano}))

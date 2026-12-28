@@ -773,6 +773,57 @@ CONFERENCIA_DA_TELA = {
 }
 
 
+def diferencas_por_nome(por_nome: dict[str, int], itens: list[tuple[str, set[str], int]]) -> tuple[list[str], list[str]]:
+    """A lista sem filtro do ano, contada por nome, × as listas de cada deputado.
+
+    `itens` traz, para cada deputado coletado, o nome que o leitor mostra, as grafias
+    com que ele aparece na lista e quantas linhas a lista dele tinha. Devolve os
+    deputados cuja contagem difere ("Nome: 65 na lista do ano × 59 na dele") e os nomes
+    da lista do ano que não são de deputado nenhum do select ("Nome: 27 linhas")."""
+    dono: dict[str, int] = {}
+    for i, (_nome, grafias, _n) in enumerate(itens):
+        for g in grafias:
+            dono.setdefault(normalizar_nome(g), i)
+    no_ano: Counter[int] = Counter()
+    sem_dono: Counter[str] = Counter()
+    for nome, n in por_nome.items():
+        de_quem = dono.get(normalizar_nome(nome))
+        if de_quem is None:
+            sem_dono[nome] += n
+        else:
+            no_ano[de_quem] += n
+    diferentes = [f"{nome}: {no_ano[i]} na lista do ano × {n} na dele" for i, (nome, _g, n) in enumerate(itens) if no_ano[i] != n]
+    fora = [f"{nome}: {n} linha(s)" for nome, n in sorted(sem_dono.items())]
+    return sorted(diferentes), fora
+
+
+def _linhas_do_ano_por_nome(con, fonte: str, ano: str) -> str:
+    """O trecho do detalhe que diz quem não fecha, quando a fonte contou a lista do ano por nome."""
+    r = con.execute("SELECT texto_original FROM totais_oficiais WHERE fonte=? AND escopo=? AND metrica='linhas_do_ano_por_nome'",
+                    (fonte, ano)).fetchone()
+    if not r or not r[0]:
+        return ""
+    itens = []
+    for chave, par, n in con.execute("""SELECT i.chave, i.parametros, t.valor FROM inventario i JOIN totais_oficiais t
+                                        ON t.fonte=i.fonte AND t.escopo=i.chave AND t.metrica='linhas_da_lista'
+                                        WHERE i.fonte=? AND i.periodo=? AND i.situacao='ok'""", (fonte, ano)):
+        p = json.loads(par or "{}")
+        grafias = {p.get("nome", "")}
+        if p.get("deputado"):
+            for (ext,) in con.execute("SELECT extra FROM pessoas_fonte WHERE fonte=? AND periodo=? AND ref=?",
+                                      (fonte, ano, f"id:{p['deputado']}")):
+                grafias |= set(json.loads(ext or "{}").get("grafias_na_fonte") or [])
+        itens.append((p.get("nome", chave), grafias, int(n)))
+    diferentes, fora = diferencas_por_nome(json.loads(r[0]), itens)
+    partes = []
+    if diferentes:
+        partes.append("deputado cuja lista não bate com a lista do ano (nota que entrou depois da coleta, por exemplo): " + "; ".join(diferentes))
+    if fora:
+        partes.append("nome que está na lista do ano e não está no select de deputado da consulta (as linhas dele ficam de fora): "
+                      + "; ".join(fora))
+    return "".join(f". {p[:1].upper()}{p[1:]}" for p in partes)
+
+
 def _divergencias_da_tela(con, rv: Revisor) -> set[tuple[str, str]]:
     """Assembleias lidas pela tela: cada item grava quantos escopos fecham (soma das
     notas × total que a tela mostra) e a lista dos que não fecham. As notas de um
@@ -810,7 +861,8 @@ def _divergencias_da_tela(con, rv: Revisor) -> set[tuple[str, str]]:
                            "confere" if lidos == contados else "observacao",
                            f"o contador 'Mostrando ... de N resultados' × as linhas que a lista mostrou; difere em {meses_diferentes} item(ns)")
         # o ano inteiro: a soma das listas por deputado × a lista sem filtro
-        for r in con.execute("SELECT escopo, valor FROM totais_oficiais WHERE fonte=? AND metrica='linhas_da_lista_do_ano'", (fonte,)):
+        for r in con.execute("SELECT escopo, valor, texto_original FROM totais_oficiais WHERE fonte=? AND metrica='linhas_da_lista_do_ano'",
+                             (fonte,)):
             soma, itens_ok, itens = con.execute(
                 """SELECT COALESCE(SUM(CAST(t.valor AS INTEGER)), 0), COUNT(DISTINCT t.escopo),
                           (SELECT COUNT(*) FROM inventario WHERE fonte=? AND periodo=?)
@@ -818,9 +870,13 @@ def _divergencias_da_tela(con, rv: Revisor) -> set[tuple[str, str]]:
                    WHERE t.fonte=? AND t.metrica='linhas_da_lista' AND i.periodo=? AND i.situacao='ok'""",
                 (fonte, r["escopo"], fonte, r["escopo"])).fetchone()
             completo = itens_ok == itens
+            detalhe = f"a lista sem filtro do ano × a soma das listas de cada deputado ({itens_ok} de {itens} deputados coletados)"
+            if r["texto_original"] and "em branco" in r["texto_original"]:
+                detalhe += f"; {r['texto_original']}"
+            if str(soma) != r["valor"]:
+                detalhe += _linhas_do_ano_por_nome(con, fonte, r["escopo"])
             rv.conferencia(fonte, "linhas_por_deputado_x_lista_do_ano", r["escopo"], r["valor"], soma,
-                           ("confere" if str(soma) == r["valor"] else "diverge") if completo else "parcial",
-                           f"a lista sem filtro do ano × a soma das listas de cada deputado ({itens_ok} de {itens} deputados coletados)")
+                           ("confere" if str(soma) == r["valor"] else "diverge") if completo else "parcial", detalhe)
         if divergentes:
             for r in con.execute("SELECT chave, extra FROM despesas WHERE fonte=?", (fonte,)):
                 if any(e in divergentes for e in json.loads(r["extra"] or "{}").get("escopos_conferencia") or ()):

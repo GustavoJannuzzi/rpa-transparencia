@@ -189,6 +189,25 @@ def test_alba_lista_paginada_e_detalhe_da_nota():
     assert n["anexo"] and n["anexo"].endswith(".pdf")
 
 
+def test_alba_linha_em_branco_fica_fora_e_e_contada():
+    """Página 3 da lista sem filtro de 2025: 20 registros na paginação, 19 linhas na tela."""
+    from coleta.fontes.alba.fonte import ler_lista as ba_lista, linhas_em_branco
+
+    html = _ler("alba/lista_2025_linha_em_branco.html")
+    assert len(ba_lista(html)) == 19 and linhas_em_branco(html) == 1
+    assert linhas_em_branco(_ler("alba/lista_hassan_2026.html")) == 0
+
+
+def test_conferencia_da_lista_do_ano_por_nome():
+    from coleta.nucleo.conferencia import diferencas_por_nome
+
+    itens = [("Olivia Santana", {"Olivia Santana"}, 59), ("Hassan", {"Hassan", "Hassan Iossef"}, 40), ("Paulo Rangel", {"Paulo Rangel"}, 0)]
+    diferentes, fora = diferencas_por_nome({"OLÍVIA SANTANA": 65, "Hassan Iossef": 40, "Luciano Ribeiro": 27}, itens)
+    assert diferentes == ["Olivia Santana: 65 na lista do ano × 59 na dele"]
+    assert fora == ["Luciano Ribeiro: 27 linha(s)"]
+    assert diferencas_por_nome({"Hassan": 40}, itens[1:2]) == ([], [])
+
+
 def test_alba_a_lista_mostra_o_valor_menos_a_glosa():
     """Processo 220579 (nov/2025): R$ 538,43 com R$ 55,89 de glosa; a lista mostra R$ 482,54."""
     from coleta.fontes.alba.fonte import dinheiro_da_alba, ler_detalhe as ba_detalhe
